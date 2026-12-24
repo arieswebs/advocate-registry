@@ -265,24 +265,60 @@ async function lookupECourtsIndia(raw) {
   return adv;
 }
 
-/* Verify a candidate photo URL actually serves an image before showing it */
+/* Fetch, validate and cache real photos (Azure Blob can be slow/flaky) */
+const photoCache = new Map(); // normalized URL -> { buffer, contentType, time }
+const PHOTO_CACHE_TTL = 6 * 60 * 60 * 1000;
+const PHOTO_CACHE_MAX = 200;
+
+async function fetchUpstreamImage(url, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.startsWith("image/")) throw new Error(`Not an image (${contentType})`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length < 100) throw new Error("Empty image");
+    return { buffer, contentType };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loadAndCacheImage(url) {
+  const parsed = new URL(url);
+  const key = parsed.href;
+  const hit = photoCache.get(key);
+  if (hit && Date.now() - hit.time < PHOTO_CACHE_TTL) return hit;
+
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const data = await fetchUpstreamImage(key, attempt === 0 ? 8000 : 14000);
+      photoCache.set(key, { ...data, time: Date.now() });
+      if (photoCache.size > PHOTO_CACHE_MAX) {
+        photoCache.delete(photoCache.keys().next().value);
+      }
+      return data;
+    } catch (err) {
+      // Retry only timeouts / network glitches; fail fast on 404 or non-images (PDFs)
+      if (err.name !== "AbortError" && !(err instanceof TypeError)) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 async function isViewableImage(url) {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-      const parsed = new URL(url);
-      if (!ALLOWED_PHOTO_HOSTS.has(parsed.hostname)) return false;
-      const res = await fetch(parsed.href, {
-        method: "HEAD",
-        headers: { "User-Agent": UA },
-        signal: controller.signal,
-      });
-      const ct = res.headers.get("content-type") || "";
-      return res.ok && ct.startsWith("image/");
-    } finally {
-      clearTimeout(timer);
-    }
+    const parsed = new URL(url);
+    if (!ALLOWED_PHOTO_HOSTS.has(parsed.hostname)) return false;
+    await loadAndCacheImage(parsed.href);
+    return true;
   } catch {
     return false;
   }
@@ -583,16 +619,12 @@ app.get("/api/photo", async (req, res) => {
     if (!ALLOWED_PHOTO_HOSTS.has(target.hostname)) {
       return res.status(403).end("Host not allowed");
     }
-    const upstream = await fetch(target.href, { headers: { "User-Agent": UA } });
-    if (!upstream.ok) return res.status(404).end("Photo unavailable");
-    const contentType = upstream.headers.get("content-type") || "image/jpeg";
-    if (!contentType.startsWith("image/")) return res.status(415).end("Not an image");
-    const buf = Buffer.from(await upstream.arrayBuffer());
+    const { buffer, contentType } = await loadAndCacheImage(target.href);
     res.set("Content-Type", contentType);
     res.set("Cache-Control", "public, max-age=86400");
-    res.send(buf);
+    res.send(buffer);
   } catch {
-    res.status(400).end("Invalid photo URL");
+    res.status(404).end("Photo unavailable");
   }
 });
 
