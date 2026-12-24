@@ -1,0 +1,10 @@
+{
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/advocate.js" }
+  ],
+  "functions": {
+    "api/advocate.js": {
+      "maxDuration": 30
+    }
+  }
+}
