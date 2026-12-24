@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 // --- Runtime demo data ---
 let demoAdvocates;
 try {
-  const data = fs.readFileSync(path.join(process.cwd(), "src", "data", "advocates.json"), "utf8");
+  const data = fs.readFileSync(path.join(__dirname, "..", "src", "data", "advocates.json"), "utf8");
   demoAdvocates = JSON.parse(data);
 } catch {
   demoAdvocates = [];
@@ -42,22 +42,37 @@ const PHOTO_CACHE_TTL = 6 * 60 * 60 * 1000;
 const PHOTO_CACHE_MAX = 200;
 
 async function fetchUpstreamImage(url, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const contentType = res.headers.get("content-type") || "";
-    if (!contentType.startsWith("image/")) throw new Error(`Not an image (${contentType})`);
-    const buffer = Buffer.from(await res.arrayBuffer());
-    if (buffer.length < 100) throw new Error("Empty image");
-    return { buffer, contentType };
-  } finally {
-    clearTimeout(timer);
-  }
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Timeout"));
+    }, timeoutMs);
+    try {
+      fetch(url, {
+        headers: { "User-Agent": UA },
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ct = res.headers.get("content-type") || "";
+          if (!ct.startsWith("image/")) throw new Error(`Not an image (${ct})`);
+          res.arrayBuffer().then((buf) => {
+            clearTimeout(timer);
+            const buffer = Buffer.from(buf);
+            if (buffer.length < 100) throw new Error("Empty image");
+            resolve({ buffer, contentType: ct });
+          });
+        })
+        .catch((e) => {
+          clearTimeout(timer);
+          reject(e);
+        });
+    } catch (e) {
+      clearTimeout(timer);
+      reject(e);
+    }
+  });
 }
 
 async function loadAndCacheImage(url) {
@@ -76,6 +91,7 @@ async function loadAndCacheImage(url) {
       }
       return data;
     } catch (err) {
+      // retry only on timeouts / network glitches; fail fast on 404 or non-images (PDFs)
       if (attempt === 1) throw err;
     }
   }
@@ -303,7 +319,7 @@ const BAR_COUNCIL_NAMES = {
   KA: "Karnataka", KAR: "Karnataka", TN: "Tamil Nadu", UP: "Uttar Pradesh", WB: "West Bengal",
   RJ: "Rajasthan", GJ: "Gujarat", BR: "Bihar", MP: "Madhya Pradesh", TS: "Telangana", KE: "Kerala",
   OR: "Odisha", PB: "Punjab & Haryana", HR: "Punjab & Haryana", CH: "Chandigarh", UK: "Uttarakhand",
-  CG: "Chhattisgarh", JH: "Jharkhand", AS: "Assam", HP: "Himachal Pradesh", JK: "Jammu & Kashmir", GA: "Goa", PY: "Puducherry",
+  CG: "Chhattisgarh", JH: "Jharkhand", AS: "Assessment", HP: "Himachal Pradesh", JK: "Jammu & Kashmir", GA: "Goa", PY: "Puducherry",
 };
 
 async function lookupECourtsIndia(raw) {
@@ -397,6 +413,21 @@ async function enrichFromProbono(adv, maxPages = 12) {
   return adv;
 }
 
+// --- fetchText helper ---
+async function fetchText(url, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeout || 15000);
+    fetch(url, { ...opts, signal: controller.signal, headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,*/*;q=0.8", ...(opts.headers || {}), } })
+      .then((res) => {
+        if (!res.ok) reject(new Error(`HTTP ${res.status} from ${new URL(url).hostname}`));
+        else res.text().then((t) => resolve({ text: t, url: res.url, res })).catch(reject);
+      })
+      .catch(reject);
+    clearTimeout(timer);
+  });
+}
+
 // --- Unified lookup ---
 async function lookupAdvocate(rawInput) {
   const raw = normalizeEnrolment(rawInput);
@@ -423,56 +454,42 @@ async function lookupAdvocate(rawInput) {
   return { found: false, enrolmentNumber: rawInput, attempts };
 }
 
-// --- fetchText helper ---
-async function fetchText(url, opts = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeout || 15000);
-  try { const res = await fetch(url, { ...opts, signal: controller.signal, headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,*/*;q=0.8", ...(opts.headers || {}), } }); if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).hostname}`); return { text: await res.text(), url: res.url, res }; } finally { clearTimeout(timer); }
-}
-
 // --- Vercel serverless handler ---
 export default async function handler(req, res) {
+  // CORS
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   if (req.method === "OPTIONS") { res.status(200).end(); return; }
 
-  // Route any /api/* paths — works both in local proxy and after Vercel rewrites
   const path = req.path;
-  const apiPrefix = "/api/";
 
-  // Health check
+  // Health
   if (path === "/api/health" && req.method === "GET") { res.status(200).json({ ok: true, service: "advocate-registry-api" }); return; }
 
+  // Photo
+  if (path === "/api/photo" && req.method === "GET") {
+    try {
+      const target = new URL(String(req.query.url || ""));
+      if (!ALLOWED_PHOTO_HOSTS.has(target.hostname)) { res.status(403).end("Host not allowed"); return; }
+      const { buffer, contentType } = await loadAndCacheImage(target.href);
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.status(200).end(buffer);
+    } catch { res.status(404).end("Photo unavailable"); }
+    return;
+  }
+
   // Lookup
-  if (path.startsWith(apiPrefix)) {
-    const sub = path.replace(apiPrefix, "");
-    // --- Lookup
-    if (sub === "advocates/lookup" && req.method === "GET") {
-      try {
-        const enrolment = String(req.query.enrolment || "").trim();
-        if (!enrolment) { res.status(400).json({ error: "enrolment parameter is required" }); return; }
-        const data = await lookupAdvocate(enrolment);
-        res.json(data);
-      } catch (err) { console.error("Lookup error:", err); res.status(500).json({ error: "Lookup failed", detail: err.message }); }
-      return;
-    }
-    // --- Photo
-    if (sub === "photo" && req.method === "GET") {
-      try {
-        const target = new URL(String(req.query.url || ""));
-        if (!ALLOWED_PHOTO_HOSTS.has(target.hostname)) { res.status(403).end("Host not allowed"); return; }
-        const { buffer, contentType } = await loadAndCacheImage(target.href);
-        res.setHeader("Content-Type", contentType);
-        res.setHeader("Cache-Control", "public, max-age=86400");
-        res.status(200).end(buffer);
-      } catch { res.status(404).end("Photo unavailable"); }
-      return;
-    }
+  if (path === "/api/advocates/lookup" && req.method === "GET") {
+    try {
+      const enrolment = String(req.query.enrolment || "").trim();
+      if (!enrolment) { res.status(400).json({ error: "enrolment parameter is required" }); return; }
+      const data = await lookupAdvocate(enrolment);
+      res.json(data);
+    } catch (err) { console.error("Lookup error:", err); res.status(500).json({ error: "Lookup failed", detail: err.message }); }
+    return;
   }
 
   res.status(404).json({ error: "Not found" });
 }
-
-// For local `node server/index.js` compatibility — keep the old Express app available but don't start a server
-if (require.main === module) { console.log("Advocate registry API ready (serverless mode). Use `vercel deploy`."); }
