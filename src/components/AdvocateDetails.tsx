@@ -183,23 +183,6 @@ export function AdvocateDetails({
             {!showPhoto && (
               <p className="photo-note">Photograph not published by the source for this record.</p>
             )}
-            <div className="hc-search-links">
-              <h4>Kerala High Court Case Search</h4>
-              <p className="link-row">
-                <a href="https://hckinfo.keralacourts.in/digicourt/Casedetailssearch/Statusadvname?advocate_name={advocate.fullName}" target="_blank" rel="noreferrer">
-                  High Court Info Portal &nearr;
-                </a>
-                <a href="https://ecourt.keralacourts.in/digicourt/Casedetailssearch?advocate_name={advocate.fullName}" target="_blank" rel="noreferrer">
-                  eCourts Kerala &nearr;
-                </a>
-                <a href="https://services.india.gov.in/service/detail/check-status-of-cases-of-kerala-high-court" target="_blank" rel="noreferrer">
-                  India Gov Service &nearr;
-                </a>
-              </p>
-              <button className="btn-view-cases" onClick={() => window.open(`https://hckinfo.keralacourts.in/digicourt/Casedetailssearch/Statusadvname?advocate_name=${encodeURIComponent(advocate.fullName)}`, '_blank')}>
-                View Cases
-              </button>
-            </div>
           </div>
         </div>
 
