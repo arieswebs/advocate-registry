@@ -619,8 +619,11 @@ app.get("/api/advocates/lookup", async (req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Court Cases Lookup (High Court of Kerala DigiCourt + official links) */
+/* Court Cases Lookup (eCourtsIndia Partner API + Kerala HC DigiCourt) */
 /* ------------------------------------------------------------------ */
+const ECOURTS_API_BASE = "https://webapi.ecourtsindia.com/api/partner";
+const getEcourtsApiKey = () => (process.env.ECOURTSINDIA_API_KEY || "").trim();
+
 const HCK_BASE = "https://hckinfo.keralacourts.in/digicourt";
 const HCK_ADVOCATE_SEARCH_URL = `${HCK_BASE}/Casedetailssearch/Advocatesearch`;
 const HCK_CAUSELIST_URL = `${HCK_BASE}/Casedetailssearch/viewCauselist`;
@@ -628,10 +631,235 @@ const HCK_GET_ADVOCATES_URL = `${HCK_BASE}/index.php/Casedetailssearch/getAdvoca
 const HCK_CASE_BY_ADV_URL = `${HCK_BASE}/index.php/Casedetailssearch/Casebyadv1`;
 
 const casesCache = new Map();
+const caseDetailCache = new Map();
 const CASES_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+const CASE_DETAIL_CACHE_TTL = 15 * 60 * 1000; // 15 minutes
 let hckDatesCache = { dates: [], time: 0 };
 const HCK_DATES_TTL = 15 * 60 * 1000;
 const MAX_CASES_RETURNED = 200;
+const ECOURTS_PAGE_SIZE = 20;
+
+async function fetchEcourtsApi(endpointPath, timeoutMs = 15000) {
+  const apiKey = getEcourtsApiKey();
+  if (!apiKey) throw new Error("ECOURTSINDIA_API_KEY is not configured");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${ECOURTS_API_BASE}${endpointPath}`, {
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* non-JSON body */
+    }
+    if (!res.ok) {
+      const msg = json?.error?.message || json?.error || json?.message || `eCourtsIndia HTTP ${res.status}`;
+      throw new Error(typeof msg === "string" ? msg : `eCourtsIndia HTTP ${res.status}`);
+    }
+    return json;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mapEcourtsSearchResult(item) {
+  const petitioners = Array.isArray(item.petitioners) ? item.petitioners.filter(Boolean) : [];
+  const respondents = Array.isArray(item.respondents) ? item.respondents.filter(Boolean) : [];
+  const petitioner = petitioners.join(", ");
+  const respondent = respondents.join(", ");
+  const parties =
+    petitioner && respondent
+      ? `${petitioner} Vs ${respondent}`
+      : petitioner || respondent || "";
+  const caseNo =
+    [item.caseType, item.registrationNumber || item.filingNumber]
+      .filter(Boolean)
+      .join(" ") ||
+    item.cnr ||
+    item.id ||
+    "";
+  const judges = Array.isArray(item.judges) ? item.judges.filter(Boolean) : [];
+
+  return {
+    cnr: item.cnr || item.id || "",
+    itemNo: "",
+    courtHall: "",
+    courtName: strip(item.courtName || ""),
+    caseType: strip(item.caseType || ""),
+    caseStatus: strip(item.caseStatus || ""),
+    bench: judges.join(" · "),
+    list: strip(item.caseStatus || ""),
+    caseNo: strip(caseNo),
+    filingNumber: strip(item.filingNumber || ""),
+    filingDate: strip(item.filingDate || ""),
+    registrationNumber: strip(item.registrationNumber || ""),
+    registrationDate: strip(item.registrationDate || ""),
+    nextHearingDate: strip(item.nextHearingDate || ""),
+    lastHearingDate: strip(item.lastHearingDate || ""),
+    decisionDate: strip(item.decisionDate || ""),
+    caseCategory: strip(item.caseCategory || ""),
+    actsAndSections: Array.isArray(item.actsAndSections) ? item.actsAndSections.filter(Boolean) : [],
+    judges,
+    petitioners,
+    respondents,
+    petitionerAdvocates: Array.isArray(item.petitionerAdvocates)
+      ? item.petitionerAdvocates.filter(Boolean)
+      : [],
+    respondentAdvocates: Array.isArray(item.respondentAdvocates)
+      ? item.respondentAdvocates.filter(Boolean)
+      : [],
+    parties,
+    petitioner,
+    respondent,
+    date: strip(item.nextHearingDate || item.lastHearingDate || item.decisionDate || item.filingDate || ""),
+    hearingCount: typeof item.hearingCount === "number" ? item.hearingCount : 0,
+    orderCount: typeof item.orderCount === "number" ? item.orderCount : 0,
+    judgmentCount: typeof item.judgmentCount === "number" ? item.judgmentCount : 0,
+    hasOrders: Boolean(item.hasOrders),
+    hasJudgments: Boolean(item.hasJudgments),
+    stateCode: strip(item.stateCode || ""),
+    source: "eCourtsIndia Partner API",
+  };
+}
+
+async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
+  const cleanName = cleanAdvocateNameForSearch(name);
+  if (!cleanName) {
+    throw new Error("Advocate name is required for eCourtsIndia search");
+  }
+  const pageNum = Math.max(1, parseInt(String(page || "1"), 10) || 1);
+  const params = new URLSearchParams({
+    advocates: cleanName,
+    page: String(pageNum),
+    pageSize: String(ECOURTS_PAGE_SIZE),
+  });
+  const cleanStatus = strip(status || "").toUpperCase();
+  if (cleanStatus && cleanStatus !== "ALL") {
+    params.set("caseStatuses", cleanStatus);
+  }
+
+  const json = await fetchEcourtsApi(`/search?${params.toString()}`);
+  const data = json?.data || {};
+  const results = Array.isArray(data.results) ? data.results : [];
+  const statusCounts = {};
+  const statusFacet = data.facets?.caseStatus?.values;
+  if (statusFacet && typeof statusFacet === "object") {
+    for (const [k, v] of Object.entries(statusFacet)) {
+      if (typeof v === "number") statusCounts[k] = v;
+    }
+  }
+  const totalCount = typeof data.totalHits === "number" ? data.totalHits : results.length;
+  const totalPages = typeof data.totalPages === "number" ? data.totalPages : Math.max(1, Math.ceil(totalCount / ECOURTS_PAGE_SIZE));
+
+  return {
+    ok: true,
+    provider: "ecourtsindia",
+    ecourtsAvailable: true,
+    keralaCauselistAvailable: isKeralaEnrolmentOrState(enrolment, state),
+    enrolmentNumber: enrolment,
+    advocateName: name,
+    court: "Indian Courts & High Courts (eCourtsIndia)",
+    matchedAdvocate: null,
+    selectedDate: "",
+    availableDates: [],
+    cases: results.map(mapEcourtsSearchResult),
+    totalCount,
+    page: typeof data.page === "number" ? data.page : pageNum,
+    pageSize: typeof data.pageSize === "number" ? data.pageSize : ECOURTS_PAGE_SIZE,
+    totalPages,
+    hasNextPage: Boolean(data.hasNextPage),
+    hasPreviousPage: Boolean(data.hasPreviousPage),
+    activeStatus: cleanStatus || "ALL",
+    statusCounts,
+    truncated: false,
+    message:
+      totalCount === 0
+        ? `No cases matched "${cleanName}"${cleanStatus && cleanStatus !== "ALL" ? ` with status ${cleanStatus}` : ""} in eCourtsIndia.`
+        : "",
+    officialLinks: buildOfficialCourtLinks(enrolment, state),
+  };
+}
+
+async function lookupCaseDetailByCnr(cnr) {
+  const cleanCnr = strip(cnr).toUpperCase();
+  if (!/^[A-Z0-9-]{6,40}$/.test(cleanCnr)) {
+    const err = new Error("Invalid CNR number");
+    err.status = 400;
+    throw err;
+  }
+  const hit = caseDetailCache.get(cleanCnr);
+  if (hit && Date.now() - hit.time < CASE_DETAIL_CACHE_TTL) {
+    return { ...hit.data, cached: true };
+  }
+  const json = await fetchEcourtsApi(`/case/${encodeURIComponent(cleanCnr)}`);
+  const d = json?.data || {};
+  const c = d.courtCaseData || {};
+  const rawFiles = Array.isArray(d.files?.files) ? d.files.files : [];
+  const files = rawFiles.map((f) => ({
+    title: strip(f.title || f.fileName || f.name || "Order / Judgment"),
+    url: strip(f.url || f.downloadUrl || f.fileUrl || ""),
+    date: strip(f.date || f.orderDate || ""),
+    type: strip(f.type || f.documentType || ""),
+  })).filter((f) => f.url || f.title);
+
+  const rawHearings = Array.isArray(c.historyOfCaseHearings) ? c.historyOfCaseHearings : [];
+  const hearings = rawHearings.map((h) => ({
+    judge: strip(h.judge || ""),
+    businessOnDate: strip(h.businessOnDate || ""),
+    hearingDate: strip(h.hearingDate || ""),
+    purposeOfListing: strip(h.purposeOfListing || ""),
+  }));
+
+  const summary =
+    typeof d.caseAiAnalysis?.summary === "string"
+      ? strip(d.caseAiAnalysis.summary)
+      : typeof d.descriptions?.summary === "string"
+      ? strip(d.descriptions.summary)
+      : "";
+
+  const payload = {
+    ok: true,
+    detail: {
+      cnr: c.cnr || cleanCnr,
+      caseNumber: strip(c.caseNumber || c.registrationNumber || ""),
+      caseType: strip(c.caseType || ""),
+      caseTypeSub: strip(c.caseTypeSub || ""),
+      caseStatus: strip(c.caseStatus || ""),
+      disposalType: strip(c.disposalType || c.disposalTypeRaw || ""),
+      courtName: strip(c.courtName || ""),
+      district: strip(c.district || ""),
+      state: strip(c.state || ""),
+      filingNumber: strip(c.filingNumber || ""),
+      filingDate: strip(c.filingDate || ""),
+      registrationNumber: strip(c.registrationNumber || ""),
+      registrationDate: strip(c.registrationDate || ""),
+      firstHearingDate: strip(c.firstHearingDate || ""),
+      lastHearingDate: strip(c.lastHearingDate || ""),
+      nextHearingDate: strip(c.nextHearingDate || ""),
+      decisionDate: strip(c.decisionDate || ""),
+      purpose: strip(c.purpose || ""),
+      judges: Array.isArray(c.judges) ? c.judges.filter(Boolean) : [],
+      petitioners: Array.isArray(c.petitioners) ? c.petitioners.filter(Boolean) : [],
+      petitionerAdvocates: Array.isArray(c.petitionerAdvocates) ? c.petitionerAdvocates.filter(Boolean) : [],
+      respondents: Array.isArray(c.respondents) ? c.respondents.filter(Boolean) : [],
+      respondentAdvocates: Array.isArray(c.respondentAdvocates) ? c.respondentAdvocates.filter(Boolean) : [],
+      hearingCount: typeof c.hearingCount === "number" ? c.hearingCount : hearings.length,
+      caseDurationDays: typeof c.caseDurationDays === "number" ? c.caseDurationDays : undefined,
+      hearings,
+      files,
+      summary,
+    },
+  };
+  caseDetailCache.set(cleanCnr, { data: payload, time: Date.now() });
+  return payload;
+}
 
 function isKeralaEnrolmentOrState(enrolment, state) {
   if ((state || "").toLowerCase().includes("kerala")) return true;
@@ -892,21 +1120,53 @@ async function fetchHckCasesForDate(matchedAdv, date) {
   return parseHckCasesHtml(html, date);
 }
 
-async function lookupAdvocateCases({ enrolment, name, state, date }) {
+async function lookupAdvocateCases({ enrolment, name, state, date, source, status, page }) {
   const cleanEnrol = strip(enrolment);
   const cleanName = strip(name);
   const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(date || "") ? date : "";
-  const cacheKey = `${normalizeEnrolment(cleanEnrol)}|${cleanName.toUpperCase()}|${cleanDate}`;
+  const cleanSource = strip(source || "").toLowerCase();
+  const cleanStatus = strip(status || "ALL").toUpperCase();
+  const cleanPage = Math.max(1, parseInt(String(page || "1"), 10) || 1);
+  const hasEcourts = Boolean(getEcourtsApiKey());
+  const keralaAvail = isKeralaEnrolmentOrState(cleanEnrol, state);
+
+  const cacheKey = `${cleanSource || "auto"}|${normalizeEnrolment(cleanEnrol)}|${cleanName.toUpperCase()}|${cleanDate}|${cleanStatus}|${cleanPage}|${hasEcourts ? "1" : "0"}`;
   const hit = casesCache.get(cacheKey);
   if (hit && Date.now() - hit.time < CASES_CACHE_TTL) {
     return { ...hit.data, cached: true };
   }
 
   const officialLinks = buildOfficialCourtLinks(cleanEnrol, state);
+  let ecourtsError = "";
 
-  if (!isKeralaEnrolmentOrState(cleanEnrol, state)) {
+  // 1. Primary: eCourtsIndia Partner API (all Indian courts, pending + disposed)
+  if (hasEcourts && cleanName && cleanSource !== "causelist") {
+    try {
+      const payload = await lookupEcourtsCases({
+        enrolment: cleanEnrol,
+        name: cleanName,
+        state,
+        status: cleanStatus,
+        page: cleanPage,
+      });
+      casesCache.set(cacheKey, { data: payload, time: Date.now() });
+      return payload;
+    } catch (err) {
+      ecourtsError = err.message;
+      console.warn("eCourtsIndia cases lookup failed, falling back:", err.message);
+      if (cleanSource === "ecourts") {
+        throw err;
+      }
+    }
+  }
+
+  // 2. Fallback (or explicitly selected): High Court of Kerala DigiCourt cause list (no CAPTCHA)
+  if (!keralaAvail) {
     const payload = {
       ok: true,
+      provider: "none",
+      ecourtsAvailable: hasEcourts,
+      keralaCauselistAvailable: false,
       enrolmentNumber: cleanEnrol,
       advocateName: cleanName,
       court: state ? `${state} Courts / eCourts` : "Indian Courts / eCourts",
@@ -916,11 +1176,14 @@ async function lookupAdvocateCases({ enrolment, name, state, date }) {
       cases: [],
       totalCount: 0,
       truncated: false,
-      message:
-        "Live automated case listing is currently available for the High Court of Kerala (advocate-wise cause list, no CAPTCHA). Other court portals require completing a CAPTCHA directly on their official website — use the links below to view all cases.",
+      message: ecourtsError
+        ? `eCourtsIndia lookup failed (${ecourtsError}). Use the official court links below to check cases directly.`
+        : "Set ECOURTSINDIA_API_KEY in your environment to enable live all-India case lookup. You can also search directly on the official court portals below.",
       officialLinks,
     };
-    casesCache.set(cacheKey, { data: payload, time: Date.now() });
+    if (!ecourtsError) {
+      casesCache.set(cacheKey, { data: payload, time: Date.now() });
+    }
     return payload;
   }
 
@@ -932,6 +1195,9 @@ async function lookupAdvocateCases({ enrolment, name, state, date }) {
   if (!matchedAdv) {
     const payload = {
       ok: true,
+      provider: "kerala-hc-causelist",
+      ecourtsAvailable: hasEcourts,
+      keralaCauselistAvailable: true,
       enrolmentNumber: cleanEnrol,
       advocateName: cleanName,
       court: "High Court of Kerala",
@@ -946,7 +1212,7 @@ async function lookupAdvocateCases({ enrolment, name, state, date }) {
         : "No matching advocate code was found in the High Court of Kerala DigiCourt registry for this enrolment number. The advocate may practice primarily in District Courts or another court — use the official links below to search directly.",
       officialLinks,
     };
-    if (!hadError) {
+    if (!hadError && !ecourtsError) {
       casesCache.set(cacheKey, { data: payload, time: Date.now() });
     }
     return payload;
@@ -981,6 +1247,9 @@ async function lookupAdvocateCases({ enrolment, name, state, date }) {
   const truncated = totalCount > MAX_CASES_RETURNED;
   const payload = {
     ok: true,
+    provider: "kerala-hc-causelist",
+    ecourtsAvailable: hasEcourts,
+    keralaCauselistAvailable: true,
     enrolmentNumber: cleanEnrol,
     advocateName: cleanName,
     court: "High Court of Kerala",
@@ -990,10 +1259,12 @@ async function lookupAdvocateCases({ enrolment, name, state, date }) {
     cases: truncated ? cases.slice(0, MAX_CASES_RETURNED) : cases,
     totalCount,
     truncated,
-    message,
+    message: ecourtsError ? `Showing Kerala HC cause list (eCourtsIndia unavailable: ${ecourtsError}). ${message}` : message,
     officialLinks,
   };
-  casesCache.set(cacheKey, { data: payload, time: Date.now() });
+  if (!ecourtsError) {
+    casesCache.set(cacheKey, { data: payload, time: Date.now() });
+  }
   return payload;
 }
 
@@ -1002,11 +1273,14 @@ app.get("/api/advocates/cases", async (req, res) => {
   const name = String(req.query.name || "").trim();
   const state = String(req.query.state || "").trim();
   const date = String(req.query.date || "").trim();
+  const source = String(req.query.source || "").trim();
+  const status = String(req.query.status || "").trim();
+  const page = String(req.query.page || "1").trim();
   if (!enrolment && !name) {
     return res.status(400).json({ error: "enrolment or name parameter is required" });
   }
   try {
-    const data = await lookupAdvocateCases({ enrolment, name, state, date });
+    const data = await lookupAdvocateCases({ enrolment, name, state, date, source, status, page });
     res.json(data);
   } catch (err) {
     console.error("Cases lookup error:", err);
@@ -1015,6 +1289,20 @@ app.get("/api/advocates/cases", async (req, res) => {
       error: "Could not fetch cases from court portal",
       detail: err.message,
       officialLinks: buildOfficialCourtLinks(enrolment, state),
+    });
+  }
+});
+
+app.get("/api/cases/:cnr", async (req, res) => {
+  try {
+    const data = await lookupCaseDetailByCnr(req.params.cnr);
+    res.json(data);
+  } catch (err) {
+    const code = err.status || (err.message.includes("not configured") ? 503 : 500);
+    console.error("Case detail error:", err);
+    res.status(code).json({
+      ok: false,
+      error: err.message || "Could not load case details",
     });
   }
 });

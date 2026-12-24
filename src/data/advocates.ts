@@ -48,15 +48,39 @@ export interface LookupResponse {
 }
 
 export interface CourtCase {
+  cnr?: string;
   itemNo: string;
   courtHall: string;
+  courtName?: string;
+  caseType?: string;
+  caseStatus?: string;
   bench: string;
   list: string;
   caseNo: string;
+  filingNumber?: string;
+  filingDate?: string;
+  registrationNumber?: string;
+  registrationDate?: string;
+  nextHearingDate?: string;
+  lastHearingDate?: string;
+  decisionDate?: string;
+  caseCategory?: string;
+  actsAndSections?: string[];
+  judges?: string[];
+  petitioners?: string[];
+  respondents?: string[];
+  petitionerAdvocates?: string[];
+  respondentAdvocates?: string[];
   parties: string;
   petitioner: string;
   respondent: string;
   date: string;
+  hearingCount?: number;
+  orderCount?: number;
+  judgmentCount?: number;
+  hasOrders?: boolean;
+  hasJudgments?: boolean;
+  stateCode?: string;
   source: string;
 }
 
@@ -68,6 +92,9 @@ export interface OfficialCourtLink {
 
 export interface AdvocateCasesResponse {
   ok: boolean;
+  provider: "ecourtsindia" | "kerala-hc-causelist" | "none";
+  keralaCauselistAvailable?: boolean;
+  ecourtsAvailable?: boolean;
   enrolmentNumber: string;
   advocateName: string;
   court: string;
@@ -80,9 +107,68 @@ export interface AdvocateCasesResponse {
   availableDates: string[];
   cases: CourtCase[];
   totalCount: number;
+  page?: number;
+  pageSize?: number;
+  totalPages?: number;
+  hasNextPage?: boolean;
+  hasPreviousPage?: boolean;
+  activeStatus?: string;
+  statusCounts?: Record<string, number>;
   truncated: boolean;
   message?: string;
   officialLinks: OfficialCourtLink[];
+  cached?: boolean;
+}
+
+export interface CaseHearing {
+  judge?: string;
+  businessOnDate?: string;
+  hearingDate?: string;
+  purposeOfListing?: string;
+}
+
+export interface CaseOrderFile {
+  title?: string;
+  url?: string;
+  date?: string;
+  type?: string;
+}
+
+export interface CaseDetail {
+  cnr: string;
+  caseNumber?: string;
+  caseType?: string;
+  caseTypeSub?: string;
+  caseStatus?: string;
+  disposalType?: string;
+  courtName?: string;
+  district?: string;
+  state?: string;
+  filingNumber?: string;
+  filingDate?: string;
+  registrationNumber?: string;
+  registrationDate?: string;
+  firstHearingDate?: string;
+  lastHearingDate?: string;
+  nextHearingDate?: string;
+  decisionDate?: string;
+  purpose?: string;
+  judges: string[];
+  petitioners: string[];
+  petitionerAdvocates: string[];
+  respondents: string[];
+  respondentAdvocates: string[];
+  hearingCount?: number;
+  caseDurationDays?: number;
+  hearings: CaseHearing[];
+  files: CaseOrderFile[];
+  summary?: string;
+}
+
+export interface CaseDetailResponse {
+  ok: boolean;
+  detail?: CaseDetail;
+  error?: string;
   cached?: boolean;
 }
 
