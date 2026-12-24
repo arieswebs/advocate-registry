@@ -553,6 +553,22 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
                         <div className="case-item-top">
                           <h3 className="case-number">{c.caseNo}</h3>
                           <div className="case-badges">
+                            {c.matchType === "enrolment" && (
+                              <span
+                                className="case-badge verified"
+                                title={`Matched exact enrolment number ${c.matchedValue || advocate.enrolmentNumber}`}
+                              >
+                                &#10003; Verified ({c.matchedValue || advocate.enrolmentNumber})
+                              </span>
+                            )}
+                            {c.matchType === "name" && (
+                              <span
+                                className="case-badge namematch"
+                                title="Matched exact advocate name in this state"
+                              >
+                                Exact Name Match
+                              </span>
+                            )}
                             {c.caseStatus && (
                               <span className={`case-status-pill ${statusClass(c.caseStatus)}`}>
                                 {c.caseStatus}

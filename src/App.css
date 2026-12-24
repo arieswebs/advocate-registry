@@ -1043,6 +1043,16 @@ code {
   color: var(--text);
 }
 
+.case-badge.verified {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.case-badge.namematch {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .case-parties {
   font-size: 0.9rem;
   color: var(--text);

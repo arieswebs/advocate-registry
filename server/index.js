@@ -729,34 +729,207 @@ function mapEcourtsSearchResult(item) {
   };
 }
 
-async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
-  const cleanName = cleanAdvocateNameForSearch(name);
-  if (!cleanName) {
-    throw new Error("Advocate name is required for eCourtsIndia search");
-  }
-  const pageNum = Math.max(1, parseInt(String(page || "1"), 10) || 1);
-  const params = new URLSearchParams({
-    advocates: cleanName,
-    page: String(pageNum),
-    pageSize: String(ECOURTS_PAGE_SIZE),
-  });
-  const cleanStatus = strip(status || "").toUpperCase();
-  if (cleanStatus && cleanStatus !== "ALL") {
-    params.set("caseStatuses", cleanStatus);
+const STATE_TO_CODE = {
+  "andhra pradesh": "AP",
+  "arunachal pradesh": "AR",
+  assam: "AS",
+  bihar: "BR",
+  chandigarh: "CH",
+  chhattisgarh: "CG",
+  delhi: "DL",
+  goa: "GA",
+  gujarat: "GJ",
+  haryana: "HR",
+  "himachal pradesh": "HP",
+  "jammu & kashmir": "JK",
+  "jammu and kashmir": "JK",
+  jharkhand: "JH",
+  karnataka: "KA",
+  kerala: "KL",
+  "madhya pradesh": "MP",
+  maharashtra: "MH",
+  "maharashtra & goa": "MH",
+  manipur: "MN",
+  meghalaya: "ML",
+  mizoram: "MZ",
+  nagaland: "NL",
+  odisha: "OR",
+  puducherry: "PY",
+  punjab: "PB",
+  "punjab & haryana": "PB",
+  rajasthan: "RJ",
+  sikkim: "SK",
+  "tamil nadu": "TN",
+  telangana: "TS",
+  tripura: "TR",
+  "uttar pradesh": "UP",
+  uttarakhand: "UK",
+  "west bengal": "WB",
+};
+
+function getStateCode(state, enrolment) {
+  const s = strip(state || "").toLowerCase();
+  if (STATE_TO_CODE[s]) return STATE_TO_CODE[s];
+  const raw = normalizeEnrolment(enrolment || "");
+  if (/^(?:KL|KER|K)\/?\d/i.test(raw)) return "KL";
+  if (/^MP\/?\d/i.test(raw)) return "MP";
+  if (/^UP\/?\d/i.test(raw)) return "UP";
+  if (/^(?:DL|D)\/?\d/i.test(raw)) return "DL";
+  return "";
+}
+
+function getEnrolmentSearchVariants(enrolment) {
+  const raw = normalizeEnrolment(enrolment || "");
+  if (!raw) return [];
+  const variants = new Set([raw]);
+
+  // Kerala: K/000472/2019 <-> K/472/2019
+  const kl = raw.match(/^(?:KL|KER|K)\/?0*(\d+[A-Z]?)\/(\d{2}|\d{4})$/);
+  if (kl) {
+    const num = kl[1];
+    const yr = kl[2].length === 2 ? `20${kl[2]}` : kl[2];
+    variants.add(`K/${num}/${yr}`);
+    if (/^\d+$/.test(num)) variants.add(`K/${num.padStart(6, "0")}/${yr}`);
   }
 
-  const json = await fetchEcourtsApi(`/search?${params.toString()}`);
-  const data = json?.data || {};
-  const results = Array.isArray(data.results) ? data.results : [];
-  const statusCounts = {};
-  const statusFacet = data.facets?.caseStatus?.values;
-  if (statusFacet && typeof statusFacet === "object") {
-    for (const [k, v] of Object.entries(statusFacet)) {
-      if (typeof v === "number") statusCounts[k] = v;
+  // MP: MP/1/2011 <-> MP/0001/2011
+  const mp = raw.match(/^MP\/?0*(\d+)\/(\d{2}|\d{4})$/);
+  if (mp) {
+    const num = mp[1];
+    const yr = mp[2].length === 2 ? `20${mp[2]}` : mp[2];
+    variants.add(`MP/${num}/${yr}`);
+    variants.add(`MP/${num.padStart(4, "0")}/${yr}`);
+  }
+
+  // UP: UP01698/76 <-> UP/01698/76 <-> UP/1698/1976
+  const up = raw.match(/^UP\/?0*(\d+)\/(\d{2}|\d{4})$/);
+  if (up) {
+    const num = up[1];
+    const yr2 = up[2].slice(-2);
+    const yr4 = up[2].length === 4 ? up[2] : parseInt(yr2, 10) > 40 ? `19${yr2}` : `20${yr2}`;
+    variants.add(`UP${num.padStart(5, "0")}/${yr2}`);
+    variants.add(`UP/${num}/${yr4}`);
+    variants.add(`UP/${num}/${yr2}`);
+  }
+
+  return [...variants];
+}
+
+function normalizeExactAdvocateName(name) {
+  return strip(name || "")
+    .replace(/\([^)]*\)/g, " ")          // remove (CAVEATOR), (K/472/2019), etc.
+    .replace(/\s*[-–]\s*\d+\s*$/g, "")   // remove AOR trailing code like "- 3476"
+    .replace(/^(?:adv(?:ocate)?|shri|smt|mr|mrs|ms|dr)\.?\s+/i, "")
+    .replace(/[^A-Z0-9]+/gi, " ")
+    .trim()
+    .toUpperCase();
+}
+
+function caseHasExactAdvocateName(item, targetNameNorm) {
+  if (!targetNameNorm) return false;
+  const allAdvs = [
+    ...(Array.isArray(item.petitionerAdvocates) ? item.petitionerAdvocates : []),
+    ...(Array.isArray(item.respondentAdvocates) ? item.respondentAdvocates : []),
+  ];
+  return allAdvs.some((a) => normalizeExactAdvocateName(a) === targetNameNorm);
+}
+
+async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
+  const cleanName = cleanAdvocateNameForSearch(name);
+  const targetNameNorm = normalizeExactAdvocateName(cleanName);
+  const stateCode = getStateCode(state, enrolment);
+  const enrolVariants = getEnrolmentSearchVariants(enrolment);
+  const cleanStatus = strip(status || "ALL").toUpperCase();
+  const pageNum = Math.max(1, parseInt(String(page || "1"), 10) || 1);
+
+  if (!cleanName && enrolVariants.length === 0) {
+    throw new Error("Advocate name or enrolment number is required");
+  }
+
+  const byCnr = new Map();
+
+  // 1. Exact quoted enrolment number queries (highest confidence — matches co-counsel/orders too)
+  if (enrolVariants.length > 0) {
+    const enrolPromises = enrolVariants.slice(0, 3).map(async (variant) => {
+      const p = new URLSearchParams({
+        query: `"${variant}"`,
+        pageSize: "50",
+      });
+      if (stateCode) p.set("stateCodes", stateCode);
+      try {
+        const json = await fetchEcourtsApi(`/search?${p.toString()}`);
+        const rows = Array.isArray(json?.data?.results) ? json.data.results : [];
+        return { variant, rows };
+      } catch {
+        return { variant, rows: [] };
+      }
+    });
+    const enrolResults = await Promise.all(enrolPromises);
+    for (const { variant, rows } of enrolResults) {
+      for (const item of rows) {
+        const cnr = item.cnr || item.id;
+        if (!cnr || byCnr.has(cnr)) continue;
+        byCnr.set(cnr, {
+          ...mapEcourtsSearchResult(item),
+          matchType: "enrolment",
+          matchedValue: variant,
+        });
+      }
     }
   }
-  const totalCount = typeof data.totalHits === "number" ? data.totalHits : results.length;
-  const totalPages = typeof data.totalPages === "number" ? data.totalPages : Math.max(1, Math.ceil(totalCount / ECOURTS_PAGE_SIZE));
+
+  // 2. Exact quoted advocate name query scoped to state, STRICTLY post-filtered
+  if (cleanName && targetNameNorm) {
+    const p = new URLSearchParams({
+      advocates: `"${cleanName}"`,
+      pageSize: "50",
+    });
+    if (stateCode) p.set("stateCodes", stateCode);
+    try {
+      const json = await fetchEcourtsApi(`/search?${p.toString()}`);
+      const rows = Array.isArray(json?.data?.results) ? json.data.results : [];
+      for (const item of rows) {
+        const cnr = item.cnr || item.id;
+        if (!cnr || byCnr.has(cnr)) continue;
+        // Reject partial matches, different middle initials, or combined names
+        if (!caseHasExactAdvocateName(item, targetNameNorm)) continue;
+        byCnr.set(cnr, {
+          ...mapEcourtsSearchResult(item),
+          matchType: "name",
+          matchedValue: cleanName,
+        });
+      }
+    } catch (err) {
+      // If we already found enrolment-verified cases, keep them instead of failing completely
+      if (byCnr.size === 0) throw err;
+    }
+  }
+
+  // Sort: enrolment-verified first, then newest filing/hearing date
+  const allMatched = [...byCnr.values()].sort((a, b) => {
+    if (a.matchType !== b.matchType) {
+      return a.matchType === "enrolment" ? -1 : 1;
+    }
+    return (b.filingDate || b.date || "").localeCompare(a.filingDate || a.date || "");
+  });
+
+  // Compute exact status counts across verified matches
+  const statusCounts = {};
+  for (const c of allMatched) {
+    const st = c.caseStatus || "UNKNOWN";
+    statusCounts[st] = (statusCounts[st] || 0) + 1;
+  }
+
+  const filtered =
+    cleanStatus && cleanStatus !== "ALL"
+      ? allMatched.filter((c) => (c.caseStatus || "UNKNOWN").toUpperCase() === cleanStatus)
+      : allMatched;
+
+  const totalCount = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / ECOURTS_PAGE_SIZE));
+  const safePage = Math.min(pageNum, totalPages);
+  const start = (safePage - 1) * ECOURTS_PAGE_SIZE;
+  const pageItems = filtered.slice(start, start + ECOURTS_PAGE_SIZE);
 
   return {
     ok: true,
@@ -765,23 +938,25 @@ async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
     keralaCauselistAvailable: isKeralaEnrolmentOrState(enrolment, state),
     enrolmentNumber: enrolment,
     advocateName: name,
-    court: "Indian Courts & High Courts (eCourtsIndia)",
+    court: stateCode
+      ? `${state || stateCode} Courts & High Court (eCourtsIndia)`
+      : "Indian Courts & High Courts (eCourtsIndia)",
     matchedAdvocate: null,
     selectedDate: "",
     availableDates: [],
-    cases: results.map(mapEcourtsSearchResult),
+    cases: pageItems,
     totalCount,
-    page: typeof data.page === "number" ? data.page : pageNum,
-    pageSize: typeof data.pageSize === "number" ? data.pageSize : ECOURTS_PAGE_SIZE,
+    page: safePage,
+    pageSize: ECOURTS_PAGE_SIZE,
     totalPages,
-    hasNextPage: Boolean(data.hasNextPage),
-    hasPreviousPage: Boolean(data.hasPreviousPage),
+    hasNextPage: safePage < totalPages,
+    hasPreviousPage: safePage > 1,
     activeStatus: cleanStatus || "ALL",
     statusCounts,
     truncated: false,
     message:
       totalCount === 0
-        ? `No cases matched "${cleanName}"${cleanStatus && cleanStatus !== "ALL" ? ` with status ${cleanStatus}` : ""} in eCourtsIndia.`
+        ? `No exact matches found for ${cleanName || enrolment}${enrolment ? ` (${enrolment})` : ""}${stateCode ? ` in ${state || stateCode}` : ""} on eCourtsIndia.`
         : "",
     officialLinks: buildOfficialCourtLinks(enrolment, state),
   };

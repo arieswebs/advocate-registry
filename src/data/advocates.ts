@@ -81,6 +81,8 @@ export interface CourtCase {
   hasOrders?: boolean;
   hasJudgments?: boolean;
   stateCode?: string;
+  matchType?: "enrolment" | "name" | "causelist";
+  matchedValue?: string;
   source: string;
 }
 
