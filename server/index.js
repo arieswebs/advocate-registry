@@ -14,9 +14,14 @@ const UA =
 const cache = new Map();
 const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 
-const demoAdvocates = JSON.parse(
-  fs.readFileSync(path.join(__dirname, "..", "src", "data", "advocates.json"), "utf8")
-);
+let demoAdvocates = [];
+try {
+  demoAdvocates = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "src", "data", "advocates.json"), "utf8")
+  );
+} catch (err) {
+  console.warn("Could not load demo advocates dataset:", err.message);
+}
 
 const strip = (s) => (s || "").replace(/\s+/g, " ").trim();
 
@@ -630,12 +635,22 @@ app.get("/api/photo", async (req, res) => {
 
 app.get("/api/health", (_, res) => res.json({ ok: true, service: "advocate-registry-api" }));
 
+const isVercel = Boolean(process.env.VERCEL);
 const distDir = path.join(__dirname, "..", "dist");
-if (fs.existsSync(distDir)) {
+if (!isVercel && fs.existsSync(distDir)) {
   app.use(express.static(distDir));
   app.get(/^(?!\/api\/).*/, (_, res) => res.sendFile(path.join(distDir, "index.html")));
 }
 
-app.listen(PORT, () => {
-  console.log(`Advocate lookup API running at http://localhost:${PORT}`);
-});
+const isDirectRun =
+  !isVercel &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  app.listen(PORT, () => {
+    console.log(`Advocate lookup API running at http://localhost:${PORT}`);
+  });
+}
+
+export default app;
