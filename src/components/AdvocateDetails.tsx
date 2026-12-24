@@ -8,6 +8,7 @@ interface AdvocateDetailsProps {
   searchedValue: string;
   attempts?: LookupAttempt[];
   onBack: () => void;
+  onViewCases: (advocate: Advocate) => void;
 }
 
 export function AdvocateDetails({
@@ -17,6 +18,7 @@ export function AdvocateDetails({
   searchedValue,
   attempts = [],
   onBack,
+  onViewCases,
 }: AdvocateDetailsProps) {
   const [failedPhotoUrl, setFailedPhotoUrl] = useState<string | null>(null);
   if (loading) {
@@ -144,7 +146,6 @@ export function AdvocateDetails({
     },
   ];
 
-  const hasContact = Boolean(advocate.mobile || advocate.email);
   const showPhoto = Boolean(advocate.photoUrl) && failedPhotoUrl !== advocate.photoUrl;
 
   return (
@@ -230,20 +231,25 @@ export function AdvocateDetails({
             ))}
         </div>
 
-        {hasContact && (
-          <div className="detail-actions">
-            {advocate.mobile && (
-              <a className="action-btn tel" href={`tel:${advocate.mobile}`}>
-                &#128222; Call {advocate.mobile}
-              </a>
-            )}
-            {advocate.email && (
-              <a className="action-btn email" href={`mailto:${advocate.email}`}>
-                &#9993; Email
-              </a>
-            )}
-          </div>
-        )}
+        <div className="detail-actions">
+          <button
+            type="button"
+            className="action-btn cases"
+            onClick={() => onViewCases(advocate)}
+          >
+            &#128193; View Cases
+          </button>
+          {advocate.mobile && (
+            <a className="action-btn tel" href={`tel:${advocate.mobile}`}>
+              &#128222; Call {advocate.mobile}
+            </a>
+          )}
+          {advocate.email && (
+            <a className="action-btn email" href={`mailto:${advocate.email}`}>
+              &#9993; Email
+            </a>
+          )}
+        </div>
 
         {advocate.sources && advocate.sources.length > 0 && (
           <div className="sources">

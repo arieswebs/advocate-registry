@@ -618,6 +618,407 @@ app.get("/api/advocates/lookup", async (req, res) => {
   }
 });
 
+/* ------------------------------------------------------------------ */
+/* Court Cases Lookup (High Court of Kerala DigiCourt + official links) */
+/* ------------------------------------------------------------------ */
+const HCK_BASE = "https://hckinfo.keralacourts.in/digicourt";
+const HCK_ADVOCATE_SEARCH_URL = `${HCK_BASE}/Casedetailssearch/Advocatesearch`;
+const HCK_CAUSELIST_URL = `${HCK_BASE}/Casedetailssearch/viewCauselist`;
+const HCK_GET_ADVOCATES_URL = `${HCK_BASE}/index.php/Casedetailssearch/getAdvocates/1`;
+const HCK_CASE_BY_ADV_URL = `${HCK_BASE}/index.php/Casedetailssearch/Casebyadv1`;
+
+const casesCache = new Map();
+const CASES_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+let hckDatesCache = { dates: [], time: 0 };
+const HCK_DATES_TTL = 15 * 60 * 1000;
+const MAX_CASES_RETURNED = 200;
+
+function isKeralaEnrolmentOrState(enrolment, state) {
+  if ((state || "").toLowerCase().includes("kerala")) return true;
+  return /^(?:KL|KER|K)\/?\d/i.test(normalizeEnrolment(enrolment || ""));
+}
+
+function buildOfficialCourtLinks(enrolment, state) {
+  const links = [];
+  const raw = (enrolment || "").trim();
+  const s = (state || "").toLowerCase();
+
+  if (isKeralaEnrolmentOrState(raw, state)) {
+    links.push(
+      {
+        name: "High Court of Kerala — Case Status (Advocate Name)",
+        url: `${HCK_BASE}/Casedetailssearch/Statusadvname`,
+        note: "Full pending & disposed history (CAPTCHA required on court site)",
+      },
+      {
+        name: "High Court of Kerala — Advocate-Wise Cause List",
+        url: HCK_ADVOCATE_SEARCH_URL,
+        note: "Official daily cause list lookup",
+      },
+      {
+        name: "High Court of Kerala — Daily Cause Lists",
+        url: HCK_CAUSELIST_URL,
+        note: "All bench cause lists by date",
+      }
+    );
+  }
+  if (s.includes("madhya pradesh") || /^MP/i.test(normalizeEnrolment(raw))) {
+    links.push({
+      name: "High Court of Madhya Pradesh — Case Status",
+      url: "https://mphc.gov.in/case-status",
+      note: "Search by advocate name or enrolment (CAPTCHA required on court site)",
+    });
+  }
+  if (s.includes("uttar pradesh") || /^UP/i.test(normalizeEnrolment(raw))) {
+    links.push({
+      name: "Allahabad High Court — Case Status",
+      url: "https://www.allahabadhighcourt.in/apps/status_ccms/",
+      note: "Search by advocate roll number (CAPTCHA required on court site)",
+    });
+  }
+  if (s.includes("delhi") || /^(?:D|DL)\//i.test(normalizeEnrolment(raw))) {
+    links.push({
+      name: "High Court of Delhi — Case Status",
+      url: "https://delhihighcourt.nic.in/web/case-status/case-status",
+      note: "Search by advocate name (CAPTCHA required on court site)",
+    });
+  }
+
+  links.push(
+    {
+      name: "eCourts High Courts Services",
+      url: "https://hcservices.ecourts.gov.in/hcservices/main.php",
+      note: "All High Courts in India — Advocate Name / Bar Code search (CAPTCHA required)",
+    },
+    {
+      name: "eCourts District Courts Services",
+      url: "https://services.ecourts.gov.in/ecourtindia_v6/",
+      note: "District & Subordinate Courts across India (CAPTCHA required)",
+    }
+  );
+  if (raw) {
+    links.push({
+      name: "eCourtsIndia Bar Card Check",
+      url: `https://barcouncils.ecourtsindia.com/check?enrolment=${encodeURIComponent(raw)}`,
+      note: "Third-party compiled bar council & court listing check",
+    });
+  }
+  return links;
+}
+
+async function fetchHckPost(url, bodyObj, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": UA,
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        Origin: "https://hckinfo.keralacourts.in",
+        Referer: HCK_ADVOCATE_SEARCH_URL,
+      },
+      body: new URLSearchParams(bodyObj).toString(),
+    });
+    if (!res.ok) throw new Error(`Kerala High Court HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getHckCauselistDates() {
+  if (hckDatesCache.dates.length && Date.now() - hckDatesCache.time < HCK_DATES_TTL) {
+    return hckDatesCache.dates;
+  }
+  try {
+    const { text } = await fetchText(HCK_CAUSELIST_URL, { timeout: 12000 });
+    const dates = [...new Set([...text.matchAll(/\b(20\d{2}-\d{2}-\d{2})\b/g)].map((m) => m[1]))]
+      .sort()
+      .reverse();
+    if (dates.length > 0) {
+      hckDatesCache = { dates, time: Date.now() };
+      return dates;
+    }
+  } catch { /* fallback below */ }
+  const today = new Date().toISOString().slice(0, 10);
+  return [today];
+}
+
+function cleanAdvocateNameForSearch(name) {
+  return strip(name || "")
+    .replace(/^(?:Shri|Smt\.?|Ms\.?|Mr\.?|Mrs\.?|Adv\.?|Dr\.?)\s+/i, "")
+    .replace(/\([^)]*\)/g, "")
+    .trim();
+}
+
+function normalizeNameKey(name) {
+  return cleanAdvocateNameForSearch(name).replace(/[^A-Z0-9]/gi, "").toUpperCase();
+}
+
+function extractHckEnrolment(item) {
+  if (item.sublabel) return strip(item.sublabel);
+  const m = String(item.label || "").match(/\(([^)]+)\)\s*$/);
+  return m ? strip(m[1]) : "";
+}
+
+async function findHckAdvocate(enrolment, name) {
+  const core = keralaCore(enrolment || "");
+  const queries = [];
+  if (core) {
+    queries.push(`K/${core}`);
+    queries.push(core);
+  }
+  const cleanName = cleanAdvocateNameForSearch(name);
+  if (cleanName.length >= 3) {
+    queries.push(cleanName);
+    const words = cleanName.split(/\s+/).filter((w) => w.length >= 4);
+    if (words.length > 1) {
+      queries.push(words[0]);
+      queries.push(words[words.length - 1]);
+    }
+  }
+
+  const uniqueQueries = [...new Set(queries.filter((q) => q && q.length >= 3))];
+  const targetNameKey = normalizeNameKey(name);
+  let hadError = false;
+
+  for (const q of uniqueQueries) {
+    let rawJson;
+    try {
+      rawJson = await fetchHckPost(HCK_GET_ADVOCATES_URL, { search: q }, 12000);
+    } catch {
+      hadError = true;
+      continue;
+    }
+    if (!rawJson || rawJson.trim() === "null") continue;
+    let items;
+    try {
+      items = JSON.parse(rawJson);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(items) || items.length === 0) continue;
+
+    // 1. Exact enrolment number match (highest confidence)
+    if (core) {
+      const exact = items.find((item) => {
+        const enrol = extractHckEnrolment(item);
+        return enrol && keralaCore(enrol) === core;
+      });
+      if (exact) {
+        return {
+          match: {
+            code: String(exact.keyval),
+            label: strip(exact.label),
+            enrolment: extractHckEnrolment(exact) || enrolment,
+          },
+          hadError: false,
+        };
+      }
+    }
+
+    // 2. Exact name match fallback only when searching by name and single match
+    if (targetNameKey && !core) {
+      const matches = items.filter((item) => {
+        const labelName = String(item.label || "").replace(/\([^)]*\)/g, "");
+        return normalizeNameKey(labelName) === targetNameKey;
+      });
+      if (matches.length === 1) {
+        return {
+          match: {
+            code: String(matches[0].keyval),
+            label: strip(matches[0].label),
+            enrolment: extractHckEnrolment(matches[0]) || enrolment,
+          },
+          hadError: false,
+        };
+      }
+    }
+  }
+  return { match: null, hadError };
+}
+
+function parseHckCasesHtml(html, date) {
+  if (!html || /no cases!/i.test(html) || !/<table/i.test(html)) return [];
+  const $ = cheerio.load(html);
+  const cases = [];
+  $("tbody tr").each((_, row) => {
+    const cells = $(row).find("td");
+    if (cells.length < 6) return;
+    const itemNo = strip(cells.eq(0).text()).replace(/(\d)(\()/g, "$1 $2");
+    const courtHall = strip(cells.eq(1).text());
+    const bench = strip(cells.eq(2).text()).replace(/^\d+\s*-\s*/, "");
+    const list = strip(cells.eq(3).text());
+    const caseNo = strip(cells.eq(4).text()).replace(/\s*\/\s*/, "/");
+    const partiesRaw = cells.eq(5).html() || "";
+    const parts = partiesRaw
+      .split(/<br\s*\/?>/i)
+      .map((part) => strip(cheerio.load(part).text()))
+      .filter(Boolean);
+    const vsIdx = parts.findIndex((p) => /^vs\.?$/i.test(p));
+    const petitioner = vsIdx >= 0 ? parts.slice(0, vsIdx).join(" ") : parts[0] || "";
+    const respondent = vsIdx >= 0 ? parts.slice(vsIdx + 1).join(" ") : "";
+    const parties = parts.join(" ");
+    if (!caseNo) return;
+    cases.push({
+      itemNo,
+      courtHall,
+      bench,
+      list,
+      caseNo,
+      parties,
+      petitioner,
+      respondent,
+      date,
+      source: "High Court of Kerala (DigiCourt Cause List)",
+    });
+  });
+  return cases;
+}
+
+async function fetchHckCasesForDate(matchedAdv, date) {
+  const html = await fetchHckPost(
+    HCK_CASE_BY_ADV_URL,
+    {
+      advocate_name: Buffer.from(encodeURIComponent(matchedAdv.label)).toString("base64"),
+      from_date: date,
+      adv_cd: String(matchedAdv.code),
+    },
+    18000
+  );
+  return parseHckCasesHtml(html, date);
+}
+
+async function lookupAdvocateCases({ enrolment, name, state, date }) {
+  const cleanEnrol = strip(enrolment);
+  const cleanName = strip(name);
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(date || "") ? date : "";
+  const cacheKey = `${normalizeEnrolment(cleanEnrol)}|${cleanName.toUpperCase()}|${cleanDate}`;
+  const hit = casesCache.get(cacheKey);
+  if (hit && Date.now() - hit.time < CASES_CACHE_TTL) {
+    return { ...hit.data, cached: true };
+  }
+
+  const officialLinks = buildOfficialCourtLinks(cleanEnrol, state);
+
+  if (!isKeralaEnrolmentOrState(cleanEnrol, state)) {
+    const payload = {
+      ok: true,
+      enrolmentNumber: cleanEnrol,
+      advocateName: cleanName,
+      court: state ? `${state} Courts / eCourts` : "Indian Courts / eCourts",
+      matchedAdvocate: null,
+      selectedDate: cleanDate,
+      availableDates: [],
+      cases: [],
+      totalCount: 0,
+      truncated: false,
+      message:
+        "Live automated case listing is currently available for the High Court of Kerala (advocate-wise cause list, no CAPTCHA). Other court portals require completing a CAPTCHA directly on their official website — use the links below to view all cases.",
+      officialLinks,
+    };
+    casesCache.set(cacheKey, { data: payload, time: Date.now() });
+    return payload;
+  }
+
+  const [availableDates, { match: matchedAdv, hadError }] = await Promise.all([
+    getHckCauselistDates(),
+    findHckAdvocate(cleanEnrol, cleanName),
+  ]);
+
+  if (!matchedAdv) {
+    const payload = {
+      ok: true,
+      enrolmentNumber: cleanEnrol,
+      advocateName: cleanName,
+      court: "High Court of Kerala",
+      matchedAdvocate: null,
+      selectedDate: cleanDate || availableDates[0] || "",
+      availableDates,
+      cases: [],
+      totalCount: 0,
+      truncated: false,
+      message: hadError
+        ? "The High Court of Kerala portal timed out or was temporarily unreachable. Please try again in a moment, or use the official links below."
+        : "No matching advocate code was found in the High Court of Kerala DigiCourt registry for this enrolment number. The advocate may practice primarily in District Courts or another court — use the official links below to search directly.",
+      officialLinks,
+    };
+    if (!hadError) {
+      casesCache.set(cacheKey, { data: payload, time: Date.now() });
+    }
+    return payload;
+  }
+
+  let selectedDate = cleanDate || availableDates[0] || new Date().toISOString().slice(0, 10);
+  let cases = [];
+  let message = "";
+
+  if (cleanDate) {
+    cases = await fetchHckCasesForDate(matchedAdv, cleanDate);
+    if (cases.length === 0) {
+      message = `No cases listed for ${matchedAdv.label} on ${cleanDate}. Try another cause list date or open the full case history portal below.`;
+    }
+  } else {
+    // Check published cause list dates until we find one with cases (up to 3 dates)
+    const datesToCheck = availableDates.slice(0, 3);
+    for (const d of datesToCheck) {
+      const list = await fetchHckCasesForDate(matchedAdv, d);
+      if (list.length > 0) {
+        selectedDate = d;
+        cases = list;
+        break;
+      }
+    }
+    if (cases.length === 0) {
+      message = `No cases listed on the latest published cause list dates (${datesToCheck.join(", ")}). Choose another date above or use the High Court Case Status link below for pending & disposed history.`;
+    }
+  }
+
+  const totalCount = cases.length;
+  const truncated = totalCount > MAX_CASES_RETURNED;
+  const payload = {
+    ok: true,
+    enrolmentNumber: cleanEnrol,
+    advocateName: cleanName,
+    court: "High Court of Kerala",
+    matchedAdvocate: matchedAdv,
+    selectedDate,
+    availableDates,
+    cases: truncated ? cases.slice(0, MAX_CASES_RETURNED) : cases,
+    totalCount,
+    truncated,
+    message,
+    officialLinks,
+  };
+  casesCache.set(cacheKey, { data: payload, time: Date.now() });
+  return payload;
+}
+
+app.get("/api/advocates/cases", async (req, res) => {
+  const enrolment = String(req.query.enrolment || "").trim();
+  const name = String(req.query.name || "").trim();
+  const state = String(req.query.state || "").trim();
+  const date = String(req.query.date || "").trim();
+  if (!enrolment && !name) {
+    return res.status(400).json({ error: "enrolment or name parameter is required" });
+  }
+  try {
+    const data = await lookupAdvocateCases({ enrolment, name, state, date });
+    res.json(data);
+  } catch (err) {
+    console.error("Cases lookup error:", err);
+    res.status(500).json({
+      ok: false,
+      error: "Could not fetch cases from court portal",
+      detail: err.message,
+      officialLinks: buildOfficialCourtLinks(enrolment, state),
+    });
+  }
+});
+
 app.get("/api/photo", async (req, res) => {
   try {
     const target = new URL(String(req.query.url || ""));

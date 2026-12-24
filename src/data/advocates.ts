@@ -47,6 +47,45 @@ export interface LookupResponse {
   cached?: boolean;
 }
 
+export interface CourtCase {
+  itemNo: string;
+  courtHall: string;
+  bench: string;
+  list: string;
+  caseNo: string;
+  parties: string;
+  petitioner: string;
+  respondent: string;
+  date: string;
+  source: string;
+}
+
+export interface OfficialCourtLink {
+  name: string;
+  url: string;
+  note: string;
+}
+
+export interface AdvocateCasesResponse {
+  ok: boolean;
+  enrolmentNumber: string;
+  advocateName: string;
+  court: string;
+  matchedAdvocate?: {
+    code: string;
+    label: string;
+    enrolment: string;
+  } | null;
+  selectedDate: string;
+  availableDates: string[];
+  cases: CourtCase[];
+  totalCount: number;
+  truncated: boolean;
+  message?: string;
+  officialLinks: OfficialCourtLink[];
+  cached?: boolean;
+}
+
 import demoJson from "./advocates.json";
 export const demoAdvocates: Advocate[] = demoJson as Advocate[];
 

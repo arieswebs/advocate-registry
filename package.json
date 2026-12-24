@@ -4,8 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n api,web -c blue,green \"node server/index.js\" \"vite --host\"",
-    "dev:api": "node server/index.js",
+    "dev": "concurrently -n api,web -c blue,green \"node --watch server/index.js\" \"vite --host\"",
+    "dev:api": "node --watch server/index.js",
     "dev:web": "vite --host",
     "build": "tsc -b && vite build",
     "start": "node server/index.js",

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { SearchBar } from "./components/SearchBar";
 import { AdvocateDetails } from "./components/AdvocateDetails";
+import { AdvocateCases } from "./components/AdvocateCases";
 import { AdvocateCard } from "./components/AdvocateCard";
 import { demoAdvocates, searchAdvocates } from "./data/advocates";
 import type { Advocate, LookupAttempt, LookupResponse } from "./data/advocates";
@@ -18,7 +19,7 @@ function loadCustom(): Advocate[] {
 }
 
 export default function App() {
-  const [view, setView] = useState<"search" | "details" | "browse">("search");
+  const [view, setView] = useState<"search" | "details" | "cases" | "browse">("search");
   const [searchedValue, setSearchedValue] = useState("");
   const [advocate, setAdvocate] = useState<Advocate | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -76,6 +77,17 @@ export default function App() {
     setLoading(false);
   };
 
+  const handleViewCases = (selected: Advocate) => {
+    setAdvocate(selected);
+    setView("cases");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const handleBackToDetails = () => {
+    setView("details");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const handleBack = () => {
     setView("search");
     setAdvocate(null);
@@ -117,7 +129,12 @@ export default function App() {
             searchedValue={searchedValue}
             attempts={attempts}
             onBack={handleBack}
+            onViewCases={handleViewCases}
           />
+        )}
+
+        {view === "cases" && advocate && (
+          <AdvocateCases advocate={advocate} onBack={handleBackToDetails} />
         )}
 
         {view === "browse" && (
