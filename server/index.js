@@ -825,6 +825,22 @@ function normalizeExactAdvocateName(name) {
     .toUpperCase();
 }
 
+function caseHasExactPartyName(item, targetNameNorm) {
+  if (!targetNameNorm) return false;
+  const allParties = [
+    ...(Array.isArray(item.petitioners) ? item.petitioners : []),
+    ...(Array.isArray(item.respondents) ? item.respondents : []),
+  ];
+  return allParties.some((p) => {
+    const norm = normalizeExactAdvocateName(p);
+    return norm === targetNameNorm || norm.includes(targetNameNorm);
+  });
+}
+
+const STATE_TO_HC_CODE = {
+  KL: "KLHC01",
+};
+
 function caseHasExactAdvocateName(item, targetNameNorm) {
   if (!targetNameNorm) return false;
   const allAdvs = [
@@ -834,11 +850,43 @@ function caseHasExactAdvocateName(item, targetNameNorm) {
   return allAdvs.some((a) => normalizeExactAdvocateName(a) === targetNameNorm);
 }
 
-async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
+function extractEnrolmentYear(enrolmentDate, enrolmentNumber) {
+  const d = strip(enrolmentDate || "");
+  if (d) {
+    const iso = d.match(/^(\d{4})[-/]/);
+    if (iso) return parseInt(iso[1], 10);
+    const dmy = d.match(/[-/](\d{4})\b/);
+    if (dmy) return parseInt(dmy[1], 10);
+    const yOnly = d.match(/\b((?:19|20)\d{2})\b/);
+    if (yOnly) return parseInt(yOnly[1], 10);
+  }
+  const e = normalizeEnrolment(enrolmentNumber || "");
+  const m4 = e.match(/\/((?:19|20)\d{2})$/);
+  if (m4) return parseInt(m4[1], 10);
+  const m2 = e.match(/\/(\d{2})$/);
+  if (m2) {
+    const yr = parseInt(m2[1], 10);
+    const cur2 = new Date().getFullYear() % 100;
+    return yr <= cur2 ? 2000 + yr : 1900 + yr;
+  }
+  return null;
+}
+
+function extractCaseFilingYear(item) {
+  const raw = strip(item.filingDate || item.registrationDate || "");
+  const iso = raw.match(/^(\d{4})/);
+  if (iso) return parseInt(iso[1], 10);
+  const cn = strip(item.caseNo || "").match(/\/((?:19|20)\d{2})\b/);
+  if (cn) return parseInt(cn[1], 10);
+  return null;
+}
+
+async function lookupEcourtsCases({ enrolment, name, state, status, page, enrolmentDate, includePreEnrolment }) {
   const cleanName = cleanAdvocateNameForSearch(name);
   const targetNameNorm = normalizeExactAdvocateName(cleanName);
   const stateCode = getStateCode(state, enrolment);
   const enrolVariants = getEnrolmentSearchVariants(enrolment);
+  const enrolmentYear = extractEnrolmentYear(enrolmentDate, enrolment);
   const cleanStatus = strip(status || "ALL").toUpperCase();
   const pageNum = Math.max(1, parseInt(String(page || "1"), 10) || 1);
 
@@ -905,12 +953,56 @@ async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
     }
   }
 
-  // Sort: enrolment-verified first, then newest filing/hearing date
-  const allMatched = [...byCnr.values()].sort((a, b) => {
-    if (a.matchType !== b.matchType) {
-      return a.matchType === "enrolment" ? -1 : 1;
+  // 3. High Court co-counsel / order-text search:
+  // On High Court portals (e.g. Kerala HC), eCourtsIndia only indexes the lead filing counsel
+  // inside petitionerAdvocates/respondentAdvocates. Co-counsel / junior advocates appear inside
+  // the order text ("BY ADVS. <Lead> <Co-counsel> ..."), often without enrolment number.
+  const hcCode = STATE_TO_HC_CODE[stateCode];
+  if (hcCode && cleanName && targetNameNorm && targetNameNorm.split(" ").length >= 2) {
+    const p = new URLSearchParams({
+      query: `"${cleanName}" AND "BY ADVS"`,
+      courtCodes: hcCode,
+      pageSize: "100",
+    });
+    try {
+      const json = await fetchEcourtsApi(`/search?${p.toString()}`);
+      const rows = Array.isArray(json?.data?.results) ? json.data.results : [];
+      for (const item of rows) {
+        const cnr = item.cnr || item.id;
+        if (!cnr || byCnr.has(cnr)) continue;
+        // Exclude cases where the advocate name appears as a litigant/party
+        if (caseHasExactPartyName(item, targetNameNorm)) continue;
+        byCnr.set(cnr, {
+          ...mapEcourtsSearchResult(item),
+          matchType: "cocounsel",
+          matchedValue: cleanName,
+        });
+      }
+    } catch {
+      /* non-blocking: keep matches from layers 1 & 2 */
     }
+  }
+
+  // Sort: enrolment-verified first, then exact lead-counsel name, then co-counsel order text, newest first
+  const matchRank = { enrolment: 0, name: 1, cocounsel: 2 };
+  const sortedAll = [...byCnr.values()].sort((a, b) => {
+    const ra = matchRank[a.matchType] ?? 3;
+    const rb = matchRank[b.matchType] ?? 3;
+    if (ra !== rb) return ra - rb;
     return (b.filingDate || b.date || "").localeCompare(a.filingDate || a.date || "");
+  });
+
+  // Hide name-only & co-counsel matches filed BEFORE the advocate's enrolment year by default
+  // (enrolment-verified matches are always kept because the exact bar number confirms identity)
+  let hiddenPreEnrolmentCount = 0;
+  const allMatched = sortedAll.filter((c) => {
+    if (c.matchType === "enrolment" || !enrolmentYear) return true;
+    const filingYear = extractCaseFilingYear(c);
+    if (filingYear && filingYear < enrolmentYear) {
+      hiddenPreEnrolmentCount += 1;
+      return Boolean(includePreEnrolment);
+    }
+    return true;
   });
 
   // Compute exact status counts across verified matches
@@ -953,6 +1045,8 @@ async function lookupEcourtsCases({ enrolment, name, state, status, page }) {
     hasPreviousPage: safePage > 1,
     activeStatus: cleanStatus || "ALL",
     statusCounts,
+    enrolmentYear: enrolmentYear || undefined,
+    hiddenPreEnrolmentCount,
     truncated: false,
     message:
       totalCount === 0
@@ -1295,17 +1389,19 @@ async function fetchHckCasesForDate(matchedAdv, date) {
   return parseHckCasesHtml(html, date);
 }
 
-async function lookupAdvocateCases({ enrolment, name, state, date, source, status, page }) {
+async function lookupAdvocateCases({ enrolment, name, state, date, source, status, page, enrolmentDate, includePreEnrolment }) {
   const cleanEnrol = strip(enrolment);
   const cleanName = strip(name);
   const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(date || "") ? date : "";
   const cleanSource = strip(source || "").toLowerCase();
   const cleanStatus = strip(status || "ALL").toUpperCase();
   const cleanPage = Math.max(1, parseInt(String(page || "1"), 10) || 1);
+  const cleanEnrolDate = strip(enrolmentDate || "");
+  const showPre = Boolean(includePreEnrolment);
   const hasEcourts = Boolean(getEcourtsApiKey());
   const keralaAvail = isKeralaEnrolmentOrState(cleanEnrol, state);
 
-  const cacheKey = `${cleanSource || "auto"}|${normalizeEnrolment(cleanEnrol)}|${cleanName.toUpperCase()}|${cleanDate}|${cleanStatus}|${cleanPage}|${hasEcourts ? "1" : "0"}`;
+  const cacheKey = `${cleanSource || "auto"}|${normalizeEnrolment(cleanEnrol)}|${cleanName.toUpperCase()}|${cleanDate}|${cleanStatus}|${cleanPage}|${cleanEnrolDate}|${showPre ? "1" : "0"}|${hasEcourts ? "1" : "0"}`;
   const hit = casesCache.get(cacheKey);
   if (hit && Date.now() - hit.time < CASES_CACHE_TTL) {
     return { ...hit.data, cached: true };
@@ -1323,6 +1419,8 @@ async function lookupAdvocateCases({ enrolment, name, state, date, source, statu
         state,
         status: cleanStatus,
         page: cleanPage,
+        enrolmentDate: cleanEnrolDate,
+        includePreEnrolment: showPre,
       });
       casesCache.set(cacheKey, { data: payload, time: Date.now() });
       return payload;
@@ -1451,11 +1549,23 @@ app.get("/api/advocates/cases", async (req, res) => {
   const source = String(req.query.source || "").trim();
   const status = String(req.query.status || "").trim();
   const page = String(req.query.page || "1").trim();
+  const enrolmentDate = String(req.query.enrolmentDate || "").trim();
+  const includePreEnrolment = req.query.includePreEnrolment === "1" || req.query.includePreEnrolment === "true";
   if (!enrolment && !name) {
     return res.status(400).json({ error: "enrolment or name parameter is required" });
   }
   try {
-    const data = await lookupAdvocateCases({ enrolment, name, state, date, source, status, page });
+    const data = await lookupAdvocateCases({
+      enrolment,
+      name,
+      state,
+      date,
+      source,
+      status,
+      page,
+      enrolmentDate,
+      includePreEnrolment,
+    });
     res.json(data);
   } catch (err) {
     console.error("Cases lookup error:", err);

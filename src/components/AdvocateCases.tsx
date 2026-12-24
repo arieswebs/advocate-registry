@@ -34,6 +34,7 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
   const [page, setPage] = useState(1);
   const [selectedDate, setSelectedDate] = useState("");
   const [filterQuery, setFilterQuery] = useState("");
+  const [includePreEnrolment, setIncludePreEnrolment] = useState(false);
 
   // Case detail drawer state
   const [selectedCnr, setSelectedCnr] = useState<string | null>(null);
@@ -47,11 +48,13 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
       source?: "auto" | "causelist";
       status?: string;
       page?: number;
+      includePreEnrolment?: boolean;
     }) => {
       const targetSource = opts?.source ?? sourceMode;
       const targetStatus = opts?.status ?? statusFilter;
       const targetPage = opts?.page ?? page;
       const targetDate = opts?.date ?? (targetSource === "causelist" ? selectedDate : "");
+      const targetIncludePre = opts?.includePreEnrolment ?? includePreEnrolment;
 
       setLoading(true);
       setError(null);
@@ -61,10 +64,12 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
           name: advocate.fullName,
         });
         if (advocate.state) params.set("state", advocate.state);
+        if (advocate.enrolmentDate) params.set("enrolmentDate", advocate.enrolmentDate);
         if (targetSource === "causelist") params.set("source", "causelist");
         if (targetSource !== "causelist") {
           params.set("page", String(targetPage));
           if (targetStatus && targetStatus !== "ALL") params.set("status", targetStatus);
+          if (targetIncludePre) params.set("includePreEnrolment", "1");
         }
         if (targetDate) params.set("date", targetDate);
 
@@ -98,13 +103,14 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
         setLoading(false);
       }
     },
-    [advocate.enrolmentNumber, advocate.fullName, advocate.state, page, selectedDate, sourceMode, statusFilter]
+    [advocate.enrolmentDate, advocate.enrolmentNumber, advocate.fullName, advocate.state, includePreEnrolment, page, selectedDate, sourceMode, statusFilter]
   );
 
   useEffect(() => {
-    void fetchCases({ page: 1, status: "ALL", source: "auto", date: "" });
+    setIncludePreEnrolment(false);
+    void fetchCases({ page: 1, status: "ALL", source: "auto", date: "", includePreEnrolment: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [advocate.enrolmentNumber, advocate.fullName, advocate.state]);
+  }, [advocate.enrolmentNumber, advocate.fullName, advocate.state, advocate.enrolmentDate]);
 
   const handleOpenCaseDetail = async (cnr: string) => {
     setSelectedCnr(cnr);
@@ -569,6 +575,14 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
                                 Exact Name Match
                               </span>
                             )}
+                            {c.matchType === "cocounsel" && (
+                              <span
+                                className="case-badge cocounsel"
+                                title="Listed as counsel / co-counsel in the High Court order text (BY ADVS)"
+                              >
+                                HC Order Counsel
+                              </span>
+                            )}
                             {c.caseStatus && (
                               <span className={`case-status-pill ${statusClass(c.caseStatus)}`}>
                                 {c.caseStatus}
@@ -586,6 +600,17 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
                         {c.cnr && <div className="case-cnr">CNR: {c.cnr}</div>}
 
                         {c.courtName && <div className="case-court-name">{c.courtName}</div>}
+
+                        {(c.matchType === "cocounsel" || c.matchType === "enrolment") &&
+                          ((c.petitionerAdvocates && c.petitionerAdvocates.length > 0) ||
+                            (c.respondentAdvocates && c.respondentAdvocates.length > 0)) && (
+                            <div className="case-lead-counsel">
+                              Lead counsel:{" "}
+                              {[...(c.petitionerAdvocates || []), ...(c.respondentAdvocates || [])]
+                                .slice(0, 2)
+                                .join(", ")}
+                            </div>
+                          )}
 
                         <p className="case-parties">
                           {c.petitioner && c.respondent ? (
@@ -667,6 +692,35 @@ export function AdvocateCases({ advocate, onBack }: AdvocateCasesProps) {
                 {data.message || "No cases found."}
               </div>
             )}
+
+            {data.provider === "ecourtsindia" &&
+              data.enrolmentYear &&
+              (data.hiddenPreEnrolmentCount || 0) > 0 && (
+                <div className="pre-enrolment-bar">
+                  <span>
+                    {includePreEnrolment
+                      ? `Showing ${data.hiddenPreEnrolmentCount} name-only match${data.hiddenPreEnrolmentCount === 1 ? "" : "es"} filed before ${data.enrolmentYear} (enrolment year).`
+                      : `${data.hiddenPreEnrolmentCount} name-only match${data.hiddenPreEnrolmentCount === 1 ? "" : "es"} filed before ${data.enrolmentYear} (enrolment year) hidden.`}
+                  </span>
+                  <button
+                    type="button"
+                    className="case-detail-btn"
+                    onClick={() => {
+                      const next = !includePreEnrolment;
+                      setIncludePreEnrolment(next);
+                      setPage(1);
+                      void fetchCases({
+                        includePreEnrolment: next,
+                        page: 1,
+                        source: "auto",
+                        status: statusFilter,
+                      });
+                    }}
+                  >
+                    {includePreEnrolment ? "Hide pre-enrolment" : "Show anyway"}
+                  </button>
+                </div>
+              )}
           </>
         )}
 

@@ -81,7 +81,7 @@ export interface CourtCase {
   hasOrders?: boolean;
   hasJudgments?: boolean;
   stateCode?: string;
-  matchType?: "enrolment" | "name" | "causelist";
+  matchType?: "enrolment" | "name" | "cocounsel" | "causelist";
   matchedValue?: string;
   source: string;
 }
@@ -116,6 +116,8 @@ export interface AdvocateCasesResponse {
   hasPreviousPage?: boolean;
   activeStatus?: string;
   statusCounts?: Record<string, number>;
+  enrolmentYear?: number;
+  hiddenPreEnrolmentCount?: number;
   truncated: boolean;
   message?: string;
   officialLinks: OfficialCourtLink[];
